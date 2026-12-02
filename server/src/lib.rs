@@ -9,12 +9,17 @@ use ruchat_shared::{
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpListener;
 use tokio::sync::{mpsc, RwLock};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
+
+use crate::tls::{TlsServer, TLS_HANDSHAKE_TIMEOUT};
+
+pub mod tls;
 
 /// How long a connection may wait for its first Auth message.
 pub const AUTH_TIMEOUT: Duration = Duration::from_secs(20);
@@ -209,7 +214,10 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 }
 
 /// Accept connections forever on an already-bound listener.
-pub async fn serve(listener: TcpListener, cfg: ServerConfig) -> Result<()> {
+///
+/// When `tls` is set, every accepted TCP connection is upgraded to TLS before
+/// the WebSocket handshake.
+pub async fn serve(listener: TcpListener, cfg: ServerConfig, tls: Option<TlsServer>) -> Result<()> {
     let state = Arc::new(State {
         inner: RwLock::new(Inner::default()),
     });
@@ -220,8 +228,20 @@ pub async fn serve(listener: TcpListener, cfg: ServerConfig) -> Result<()> {
             Ok((stream, peer)) => {
                 let state = Arc::clone(&state);
                 let cfg = Arc::clone(&cfg);
+                let tls = tls.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_connection(stream, peer.to_string(), state, cfg).await {
+                    let result = async {
+                        if let Some(tls_server) = tls {
+                            let stream = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, tls_server.accept(stream))
+                                .await
+                                .context("TLS handshake timed out")??;
+                            handle_connection(stream, peer.to_string(), state, cfg).await
+                        } else {
+                            handle_connection(stream, peer.to_string(), state, cfg).await
+                        }
+                    }
+                    .await;
+                    if let Err(e) = result {
                         debug!("connection {peer} ended: {e:#}");
                     }
                 });
@@ -234,12 +254,15 @@ pub async fn serve(listener: TcpListener, cfg: ServerConfig) -> Result<()> {
     }
 }
 
-async fn handle_connection(
-    stream: TcpStream,
+async fn handle_connection<S>(
+    stream: S,
     peer: String,
     state: Arc<State>,
     cfg: Arc<ServerConfig>,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let mut ws_cfg = WebSocketConfig::default();
     ws_cfg.max_message_size = Some(MAX_FRAME_SIZE);
     ws_cfg.max_frame_size = Some(MAX_FRAME_SIZE);

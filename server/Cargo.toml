@@ -5,6 +5,10 @@ edition = "2021"
 
 [dependencies]
 ruchat-shared = { path = "../shared" }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
 tokio = { workspace = true }
 tokio-tungstenite = { workspace = true }
 tungstenite = { workspace = true }

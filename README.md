@@ -26,7 +26,8 @@ Requires Rust 1.75+.
 
 ```bash
 # first run: the API key is generated automatically into ./ruchat-api.key
-./target/release/ruchat-server --addr 0.0.0.0:9001
+./target/release/ruchat-server --addr 0.0.0.0:9443 \
+    --tls-cert ./ruchat-tls/cert.pem --tls-key ./ruchat-tls/key.pem
 
 # show the API key at any time
 ./target/release/ruchat-server --key-file ruchat-api.key --show-key
@@ -34,29 +35,35 @@ Requires Rust 1.75+.
 # generate a new API key (all existing clients must update)
 ./target/release/ruchat-server --key-file ruchat-api.key --new-key
 
+# print the TLS certificate SHA-256 fingerprint (what clients must pin)
+./target/release/ruchat-server --tls-cert ./ruchat-tls/cert.pem --tls-key ./ruchat-tls/key.pem --show-fingerprint
+
 # other options
 ./target/release/ruchat-server --help
 ```
 
 | Flag | Default | Description |
 |---|---|---|
-| `-l, --addr` | `0.0.0.0:9001` | bind address |
+| `-l, --addr` | `0.0.0.0:9001` | bind address (plain mode) / `0.0.0.0:9443` (TLS mode) |
 | `-k, --key-file` | `ruchat-api.key` | API key file location |
 | `-a, --api-key` | – | use a key from an argument / env `RUCHAT_API_KEY` |
 | `--new-key` | – | rotate the API key and exit |
 | `--show-key` | – | print the API key and exit |
+| `--tls-cert` | – | TLS certificate (PEM). Enables TLS; requires `--tls-key` |
+| `--tls-key` | – | TLS private key (PEM). Enables TLS; requires `--tls-cert` |
+| `--show-fingerprint` | – | print the TLS certificate SHA-256 fingerprint and exit |
 | `--max-clients` | `0` | online user limit (0 = unlimited) |
 | `--idle-timeout` | `300` | seconds before an idle client is dropped (0 = disabled) |
 
-> **Important:** `ws://` is not encrypted. On a VPS, bind to `127.0.0.1` and put the
-> server behind nginx with TLS (`wss://`) — see the Deploy section.
+TLS is terminated by the server itself (rustls). Plain mode (`ws://`) is still
+available for local testing.
 
-## Deploy on a VPS (systemd)
+## Deploy on a VPS (systemd + TLS)
 
 Run as root from the repository root:
 
 ```bash
-apt-get update && apt-get install -y build-essential curl
+apt-get update && apt-get install -y build-essential curl openssl
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
 source "$HOME/.cargo/env"
 
@@ -69,46 +76,29 @@ source "$HOME/.cargo/env"
 2. install it to `/usr/local/bin/ruchat-server`,
 3. create the `ruchat` system user,
 4. create `/etc/ruchat/api.key` (0600, owned by `ruchat`),
-5. install and start `ruchat-server.service` on `127.0.0.1:9001`.
+5. create a self-signed TLS certificate at `/etc/ruchat/tls/cert.pem` (if missing),
+6. install and start `ruchat-server.service` on `0.0.0.0:9443` with TLS enabled.
 
-Check status and the key:
+Check status and the credentials:
 
 ```bash
 systemctl status ruchat-server
+sudo -u ruchat /usr/local/bin/ruchat-server --tls-cert /etc/ruchat/tls/cert.pem --tls-key /etc/ruchat/tls/key.pem --show-fingerprint
 sudo -u ruchat /usr/local/bin/ruchat-server --key-file /etc/ruchat/api.key --show-key
 ```
 
-### nginx (wss + TLS)
-
-Add to the HTTPS server block of your domain:
-
-```nginx
-# /etc/nginx/snippets/ruchat-ws.conf
-location = /ruchat {
-    proxy_pass http://127.0.0.1:9001;
-    proxy_http_version 1.1;
-    proxy_set_header Upgrade $http_upgrade;
-    proxy_set_header Connection "upgrade";
-    proxy_set_header Host $host;
-    proxy_set_header X-Real-IP $remote_addr;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    proxy_read_timeout 3600s;
-    proxy_send_timeout 3600s;
-    proxy_buffering off;
-}
-```
-
-Then `include /etc/nginx/snippets/ruchat-ws.conf;` inside the `server { ... }`
-block, test and reload:
+The client connects to the server with:
 
 ```bash
-nginx -t && systemctl reload nginx
+ruchat-client --server wss://<VPS_IP>:9443 --api-key <key> --cert-fingerprint <fingerprint>
 ```
 
-The client connects with `--server wss://your-domain.com/ruchat`.
-This way port 9001 does not need to be opened in the firewall.
-
-## Protocol
+The `--cert-fingerprint` value is the SHA-256 fingerprint (lowercase hex) of the
+server's TLS certificate, printed by the server at startup and by `install.sh`. The
+client pins that certificate, so a man-in-the-middle attack with a different
+certificate is rejected. A publicly trusted certificate (via nginx + a real CA) can
+be used instead of the self-signed one; in that case the client may omit
+`--cert-fingerprint` (WebPki verification).
 
 JSON with a `type` tag (see `shared/src/lib.rs`). Flow:
 
@@ -135,7 +125,7 @@ room cleanup).
 
 ```
 shared/   protocol types + validation (also used by the client)
-server/   lib.rs (logic) + main.rs (CLI, API key, systemd-friendly)
-deploy/   systemd unit + nginx snippet
+server/   lib.rs (logic) + main.rs (CLI, API key, TLS) + tls.rs (TLS listener)
+deploy/   systemd unit + install.sh
 server/tests/   end-to-end tests
 ```

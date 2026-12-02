@@ -27,7 +27,7 @@ async fn start_server() -> String {
         idle_timeout: None,
     };
     tokio::spawn(async move {
-        let _ = serve(listener, cfg).await;
+        let _ = serve(listener, cfg, None).await;
     });
     addr
 }

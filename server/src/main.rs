@@ -2,9 +2,10 @@
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
+use ruchat_server::tls::TlsServer;
 use ruchat_server::{serve, ServerConfig};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
@@ -19,7 +20,7 @@ struct Args {
 
     /// File where the API key is stored. Created automatically if missing.
     #[arg(short = 'k', long, default_value = "ruchat-api.key")]
-    key_file: PathBuf,
+    key_file: std::path::PathBuf,
 
     /// Use an API key from an argument/env instead of reading the key file.
     #[arg(short = 'a', long, env = "RUCHAT_API_KEY")]
@@ -40,6 +41,18 @@ struct Args {
     /// Disconnect clients idle for N seconds. 0 = disabled.
     #[arg(long, default_value_t = 300)]
     idle_timeout: u64,
+
+    /// Path to the TLS certificate (PEM). Requires --tls-key.
+    #[arg(long)]
+    tls_cert: Option<PathBuf>,
+
+    /// Path to the TLS private key (PEM). Requires --tls-cert.
+    #[arg(long)]
+    tls_key: Option<PathBuf>,
+
+    /// Print the TLS certificate SHA-256 fingerprint and exit.
+    #[arg(long)]
+    show_fingerprint: bool,
 }
 
 fn main() -> Result<()> {
@@ -70,6 +83,31 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    let tls_cert = args.tls_cert.clone();
+    let tls_key = args.tls_key.clone();
+    let tls: Option<TlsServer> = if tls_cert.is_some() || tls_key.is_some() {
+        if tls_cert.is_none() || tls_key.is_none() {
+            bail!("--tls-cert and --tls-key must be used together");
+        }
+        let cert_path = tls_cert.clone().unwrap();
+        let key_path = tls_key.clone().unwrap();
+        let tls_server = TlsServer::load(&cert_path, &key_path).context("failed to load the TLS listener")?;
+        info!("TLS certificate fingerprint: {}", tls_server.fingerprint());
+        Some(tls_server)
+    } else {
+        None
+    };
+
+    if args.show_fingerprint {
+        let tls_server = TlsServer::load(
+            &tls_cert.clone().unwrap_or_default(),
+            &tls_key.clone().unwrap_or_default(),
+        )
+        .context("failed to load the TLS certificate")?;
+        println!("{}", tls_server.fingerprint());
+        return Ok(());
+    }
+
     let cfg = ServerConfig {
         api_key: key.clone(),
         max_clients: args.max_clients,
@@ -89,11 +127,14 @@ fn main() -> Result<()> {
 
         info!("RuChat server v{} ready", env!("CARGO_PKG_VERSION"));
         info!("listen      : {local}");
+        if let Some(_tls_server) = &tls {
+            info!("TLS         : enabled");
+        }
         info!("API key file: {}", args.key_file.display());
-        info!("API key     : {key}");
+        let bind = format!("{}:{}", local.ip(), local.port());
         info!(
-            "client      : ruchat-client --server <VPS_IP>:{} --api-key <key>",
-            local.port()
+            "client      : ruchat-client --server {} --api-key <key> --cert-fingerprint <fingerprint>",
+            bind
         );
         if args.max_clients == 0 {
             info!("max clients : unlimited");
@@ -101,12 +142,12 @@ fn main() -> Result<()> {
             info!("max clients : {}", args.max_clients);
         }
 
-        serve(listener, cfg).await
+        serve(listener, cfg, tls).await
     })
 }
 
 /// Read the API key from the file; create a new one (mode 0600) if missing/requested.
-fn load_or_create_key(path: &Path, rotate: bool) -> Result<String> {
+fn load_or_create_key(path: &std::path::Path, rotate: bool) -> Result<String> {
     if !rotate {
         if let Ok(text) = std::fs::read_to_string(path) {
             let key = text.trim().to_string();
